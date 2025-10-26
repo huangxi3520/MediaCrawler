@@ -149,6 +149,7 @@ CREATE TABLE `douyin_aweme`
     `aweme_url`       varchar(255) DEFAULT NULL COMMENT '视频详情页URL',
     `cover_url`       varchar(500) DEFAULT NULL COMMENT '视频封面图URL',
     `video_download_url`       varchar(1024) DEFAULT NULL COMMENT '视频下载地址',
+    `local_video_path` varchar(512)  DEFAULT '' COMMENT '视频本地存储路径',
     PRIMARY KEY (`id`),
     KEY               `idx_douyin_awem_aweme_i_6f7bc6` (`aweme_id`),
     KEY               `idx_douyin_awem_create__299dfe` (`create_time`)
@@ -402,6 +403,13 @@ ALTER TABLE `bilibili_video_comment`
 
 ALTER TABLE `weibo_note_comment`
     ADD COLUMN `parent_comment_id` VARCHAR(64) DEFAULT NULL COMMENT '父评论ID';
+
+-- ----------------------------
+-- alter table douyin_aweme to add local_video_path field
+-- ----------------------------
+-- For existing databases, run this migration to add the local_video_path field:
+-- ALTER TABLE `douyin_aweme`
+--     ADD COLUMN `local_video_path` VARCHAR(512) DEFAULT '' COMMENT '视频本地存储路径';
 
 
 DROP TABLE IF EXISTS `tieba_note`;

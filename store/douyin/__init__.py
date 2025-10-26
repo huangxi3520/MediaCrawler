@@ -104,7 +104,7 @@ def _extract_video_download_url(aweme_detail: Dict) -> str:
     return actual_url_list[-1]
 
 
-async def update_douyin_aweme(aweme_item: Dict):
+async def update_douyin_aweme(aweme_item: Dict, local_video_path: str = ""):
     aweme_id = aweme_item.get("aweme_id")
     user_info = aweme_item.get("author", {})
     interact_info = aweme_item.get("statistics", {})
@@ -132,6 +132,8 @@ async def update_douyin_aweme(aweme_item: Dict):
         "video_download_url": _extract_video_download_url(aweme_item),
         "source_keyword": source_keyword_var.get(),
     }
+    # 默认添加本地视频路径字段，便于后续追踪
+    save_content_item["local_video_path"] = local_video_path
     utils.logger.info(
         f"[store.douyin.update_douyin_aweme] douyin aweme id:{aweme_id}, title:{save_content_item.get('title')}"
     )

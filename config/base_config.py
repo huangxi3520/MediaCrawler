@@ -102,6 +102,21 @@ CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = 10
 # 老版本项目使用了 db, 则需参考 schema/tables.sql line 287 增加表字段
 ENABLE_GET_SUB_COMMENTS = False
 
+# 是否开启视频下载模式, 默认不开启视频下载
+ENABLE_DOWNLOAD_VIDEO = False
+
+# 视频保存目录路径
+VIDEO_DOWNLOAD_DIR = "data/douyin/videos"
+
+# 视频下载并发数
+VIDEO_DOWNLOAD_CONCURRENCY = 3
+
+# 视频下载超时时间(秒)
+VIDEO_DOWNLOAD_TIMEOUT = 300
+
+# 视频下载最大重试次数
+VIDEO_DOWNLOAD_MAX_RETRIES = 3
+
 # 已废弃⚠️⚠️⚠️指定小红书需要爬虫的笔记ID列表
 # 已废弃⚠️⚠️⚠️ 指定笔记ID笔记列表会因为缺少xsec_token和xsec_source参数导致爬取失败
 # XHS_SPECIFIED_ID_LIST = [

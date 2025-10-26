@@ -13,7 +13,7 @@ import asyncio
 import os
 import random
 from asyncio import Task
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Coroutine, Dict, List, Optional, Tuple
 
 from playwright.async_api import (BrowserContext, BrowserType, Page, Playwright,
                                   async_playwright)
@@ -24,6 +24,7 @@ from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import douyin as douyin_store
 from tools import utils
 from tools.cdp_browser import CDPBrowserManager
+from tools.video_downloader import download_video, get_video_file_path
 from var import crawler_type_var, source_keyword_var
 
 from .client import DOUYINClient
@@ -41,6 +42,10 @@ class DouYinCrawler(AbstractCrawler):
     def __init__(self) -> None:
         self.index_url = "https://www.douyin.com"
         self.cdp_manager = None
+        self.httpx_proxy_format: Optional[Dict] = None
+        self.video_download_semaphore: Optional[asyncio.Semaphore] = None
+        self._download_results: Dict[str, str] = {}
+        self._user_agent: Optional[str] = None
 
     async def start(self) -> None:
         playwright_proxy_format, httpx_proxy_format = None, None
@@ -48,6 +53,11 @@ class DouYinCrawler(AbstractCrawler):
             ip_proxy_pool = await create_ip_pool(config.IP_PROXY_POOL_COUNT, enable_validate_ip=True)
             ip_proxy_info: IpInfoModel = await ip_proxy_pool.get_proxy()
             playwright_proxy_format, httpx_proxy_format = self.format_proxy_info(ip_proxy_info)
+        
+        # 保存代理配置和初始化下载信号量
+        self.httpx_proxy_format = httpx_proxy_format
+        if config.ENABLE_DOWNLOAD_VIDEO:
+            self.video_download_semaphore = asyncio.Semaphore(config.VIDEO_DOWNLOAD_CONCURRENCY)
 
         async with async_playwright() as playwright:
             # 根据配置选择启动模式
@@ -72,6 +82,9 @@ class DouYinCrawler(AbstractCrawler):
             self.context_page = await self.browser_context.new_page()
             await self.context_page.goto(self.index_url)
 
+            # 缓存 user agent 用于后续下载
+            self._user_agent = await self.context_page.evaluate("() => navigator.userAgent")
+            
             self.dy_client = await self.create_douyin_client(httpx_proxy_format)
             if not await self.dy_client.pong(browser_context=self.browser_context):
                 login_obj = DouYinLogin(
@@ -133,6 +146,7 @@ class DouYinCrawler(AbstractCrawler):
                         f"[DouYinCrawler.search] search douyin keyword: {keyword} failed，账号也许被风控了。")
                     break
                 dy_search_id = posts_res.get("extra", {}).get("logid", "")
+                save_tasks: List[Coroutine[Any, Any, None]] = []
                 for post_item in posts_res.get("data"):
                     try:
                         aweme_info: Dict = post_item.get("aweme_info") or \
@@ -140,9 +154,11 @@ class DouYinCrawler(AbstractCrawler):
                     except TypeError:
                         continue
                     aweme_list.append(aweme_info.get("aweme_id", ""))
-                    await douyin_store.update_douyin_aweme(aweme_item=aweme_info)
-            utils.logger.info(f"[DouYinCrawler.search] keyword:{keyword}, aweme_list:{aweme_list}")
-            await self.batch_get_note_comments(aweme_list)
+                    save_tasks.append(self.save_aweme_item(aweme_info))
+                if save_tasks:
+                    await asyncio.gather(*save_tasks)
+                utils.logger.info(f"[DouYinCrawler.search] keyword:{keyword}, aweme_list:{aweme_list}")
+                await self.batch_get_note_comments(aweme_list)
 
     async def get_specified_awemes(self):
         """Get the information and comments of the specified post"""
@@ -153,7 +169,7 @@ class DouYinCrawler(AbstractCrawler):
         aweme_details = await asyncio.gather(*task_list)
         for aweme_detail in aweme_details:
             if aweme_detail is not None:
-                await douyin_store.update_douyin_aweme(aweme_detail)
+                await self.save_aweme_item(aweme_detail)
         await self.batch_get_note_comments(config.DY_SPECIFIED_ID_LIST)
 
     async def get_aweme_detail(self, aweme_id: str, semaphore: asyncio.Semaphore) -> Any:
@@ -233,7 +249,92 @@ class DouYinCrawler(AbstractCrawler):
         note_details = await asyncio.gather(*task_list)
         for aweme_item in note_details:
             if aweme_item is not None:
-                await douyin_store.update_douyin_aweme(aweme_item)
+                await self.save_aweme_item(aweme_item)
+
+    async def save_aweme_item(self, aweme_item: Dict) -> None:
+        """
+        保存视频信息，如果启用了视频下载功能则下载视频
+        """
+        local_video_path = ""
+        
+        # 如果启用视频下载功能，则下载视频
+        if config.ENABLE_DOWNLOAD_VIDEO:
+            local_video_path = await self.download_aweme_video(aweme_item)
+        
+        # 保存视频信息和本地路径
+        await douyin_store.update_douyin_aweme(aweme_item=aweme_item, local_video_path=local_video_path)
+    
+    async def download_aweme_video(self, aweme_item: Dict) -> str:
+        """
+        下载视频文件
+        Args:
+            aweme_item: 视频信息字典
+        Returns:
+            本地视频文件路径，下载失败返回空字符串
+        """
+        aweme_id = aweme_item.get("aweme_id", "")
+        if not aweme_id:
+            utils.logger.warning("[DouYinCrawler.download_aweme_video] Empty aweme_id")
+            return ""
+        
+        # 从缓存中查找是否已下载
+        if aweme_id in self._download_results:
+            return self._download_results[aweme_id]
+        
+        # 提取视频下载URL
+        video_url = douyin_store._extract_video_download_url(aweme_item)
+        if not video_url:
+            utils.logger.warning(f"[DouYinCrawler.download_aweme_video] No video URL found for aweme_id: {aweme_id}")
+            return ""
+        
+        # 生成文件保存路径
+        title = aweme_item.get("desc", "")
+        save_path = get_video_file_path(
+            save_dir=config.VIDEO_DOWNLOAD_DIR,
+            aweme_id=aweme_id,
+            title=title,
+            file_extension="mp4"
+        )
+        
+        # 准备下载请求头
+        download_headers = {
+            "User-Agent": self._user_agent or "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "Referer": "https://www.douyin.com/",
+            "Accept": "*/*",
+            "Range": "bytes=0-",
+        }
+        cookie_header = getattr(self.dy_client, "headers", {}).get("Cookie", "") if hasattr(self, "dy_client") else ""
+        if cookie_header:
+            download_headers["Cookie"] = cookie_header
+        
+        # 下载视频
+        if self.video_download_semaphore:
+            async with self.video_download_semaphore:
+                success = await download_video(
+                    video_url=video_url,
+                    save_path=save_path,
+                    headers=download_headers,
+                    proxies=self.httpx_proxy_format,
+                    timeout=config.VIDEO_DOWNLOAD_TIMEOUT,
+                    max_retries=config.VIDEO_DOWNLOAD_MAX_RETRIES
+                )
+        else:
+            success = await download_video(
+                video_url=video_url,
+                save_path=save_path,
+                headers=download_headers,
+                proxies=self.httpx_proxy_format,
+                timeout=config.VIDEO_DOWNLOAD_TIMEOUT,
+                max_retries=config.VIDEO_DOWNLOAD_MAX_RETRIES
+            )
+        
+        if success:
+            self._download_results[aweme_id] = save_path
+            utils.logger.info(f"[DouYinCrawler.download_aweme_video] Video downloaded: {aweme_id} -> {save_path}")
+            return save_path
+        else:
+            utils.logger.error(f"[DouYinCrawler.download_aweme_video] Failed to download video: {aweme_id}")
+            return ""
 
     @staticmethod
     def format_proxy_info(ip_proxy_info: IpInfoModel) -> Tuple[Optional[Dict], Optional[Dict]]:
@@ -251,10 +352,11 @@ class DouYinCrawler(AbstractCrawler):
     async def create_douyin_client(self, httpx_proxy: Optional[str]) -> DOUYINClient:
         """Create douyin client"""
         cookie_str, cookie_dict = utils.convert_cookies(await self.browser_context.cookies())  # type: ignore
+        user_agent = self._user_agent or await self.context_page.evaluate("() => navigator.userAgent")
         douyin_client = DOUYINClient(
             proxies=httpx_proxy,
             headers={
-                "User-Agent": await self.context_page.evaluate("() => navigator.userAgent"),
+                "User-Agent": user_agent,
                 "Cookie": cookie_str,
                 "Host": "www.douyin.com",
                 "Origin": "https://www.douyin.com/",
